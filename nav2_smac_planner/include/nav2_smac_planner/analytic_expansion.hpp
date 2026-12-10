@@ -16,6 +16,8 @@
 #define NAV2_SMAC_PLANNER__ANALYTIC_EXPANSION_HPP_
 
 #include <string>
+#include <optional>
+#include <functional>
 #include <vector>
 #include <list>
 #include <memory>
@@ -44,18 +46,15 @@ public:
   struct AnalyticExpansionNode
   {
     AnalyticExpansionNode(
-      NodePtr & node_in,
-      Coordinates & initial_coords_in,
-      Coordinates & proposed_coords_in)
-    : node(node_in),
-      initial_coords(initial_coords_in),
-      proposed_coords(proposed_coords_in)
+      const Coordinates & proposed_coords_in,
+      const float & cost_in)
+    : proposed_coords(proposed_coords_in),
+      cost(cost_in)
     {
     }
 
-    NodePtr node;
-    Coordinates initial_coords;
     Coordinates proposed_coords;
+    float cost;
   };
 
   typedef std::vector<AnalyticExpansionNode> AnalyticExpansionNodes;
@@ -96,9 +95,10 @@ public:
    * @param goal The goal node to plan to
    * @param getter The function object that gets valid nodes from the graph
    * @param state_space State space to use for computing analytic expansions
-   * @return A set of analytically expanded nodes to the goal from current node, if possible
+   * @return std::nullopt if no valid shot exists; else the samples between node and goal
+   *   (empty list if node and goal coincide). The samples are float poses, not graph nodes
    */
-  AnalyticExpansionNodes getAnalyticPath(
+  std::optional<AnalyticExpansionNodes> getAnalyticPath(
     const NodePtr & node, const NodePtr & goal,
     const NodeGetter & getter, const ompl::base::StateSpacePtr & state_space);
 

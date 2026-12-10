@@ -44,6 +44,8 @@ AStarAlgorithm<NodeT>::AStarAlgorithm(
   _y_size(0),
   _search_info(search_info),
   _goal_coordinates(Coordinates()),
+  _start_coordinates(Coordinates()),
+  _exact_start_coordinates(Coordinates()),
   _start(nullptr),
   _goal(nullptr),
   _motion_model(motion_model)
@@ -138,7 +140,8 @@ template<>
 void AStarAlgorithm<Node2D>::setStart(
   const float & mx,
   const float & my,
-  const unsigned int & dim_3)
+  const unsigned int & dim_3,
+  const float & /*exact_dim_3*/)
 {
   if (dim_3 != 0) {
     throw std::runtime_error("Node type Node2D cannot be given non-zero starting dim 3.");
@@ -154,7 +157,8 @@ template<typename NodeT>
 void AStarAlgorithm<NodeT>::setStart(
   const float & mx,
   const float & my,
-  const unsigned int & dim_3)
+  const unsigned int & dim_3,
+  const float & exact_dim_3)
 {
   _start = addToGraph(
     NodeT::getIndex(
@@ -162,6 +166,38 @@ void AStarAlgorithm<NodeT>::setStart(
       static_cast<unsigned int>(my),
       dim_3));
   _start->setPose(Coordinates(mx, my, dim_3));
+  _start_coordinates = Coordinates(mx, my, dim_3);
+  if (std::isnan(exact_dim_3)) {
+    _exact_start_coordinates = _start_coordinates;
+  } else {
+    _exact_start_coordinates = Coordinates(mx, my, exact_dim_3);
+  }
+}
+
+template<>
+bool AStarAlgorithm<Node2D>::preSearchShot(CoordinateVector & /*path*/, bool & done)
+{
+  done = false;
+  return false;
+}
+
+template<typename NodeT>
+bool AStarAlgorithm<NodeT>::preSearchShot(CoordinateVector & path, bool & done)
+{
+  // Detached start node with the exact start position, alive until the backtrace is done
+  NodeT start_node(std::numeric_limits<uint64_t>::max());
+  start_node.pose = _exact_start_coordinates;
+  NodeGetter unused_getter = [](const uint64_t &, NodePtr &) -> bool {return false;};
+  auto shot = _expander->getAnalyticPath(
+    &start_node, getGoal(), unused_getter, NodeT::motion_table.state_space);
+  if (shot.has_value()) {
+    _expander->setAnalyticPath(&start_node, getGoal(), *shot);
+    done = true;
+    return getGoal()->backtracePath(path);
+  }
+  // No shot: same cell and heading as the goal has no path, otherwise search as usual
+  done = (_start == _goal);
+  return false;
 }
 
 template<>
@@ -278,6 +314,15 @@ bool AStarAlgorithm<NodeT>::createPath(
 
   if (!areInputsValid()) {
     return false;
+  }
+
+  // Pre-search: a shot from the exact start to the goal
+  {
+    bool done = false;
+    const bool found = preSearchShot(path, done);
+    if (done) {
+      return found;
+    }
   }
 
   // 0) Add starting point to the open set

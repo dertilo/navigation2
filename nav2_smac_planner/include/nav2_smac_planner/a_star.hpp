@@ -142,11 +142,14 @@ public:
    * @param mx The node X index of the goal
    * @param my The node Y index of the goal
    * @param dim_3 The node dim_3 index of the goal
+   * @param exact_dim_3 Exact goal dim_3 (heading in bin units), NaN: use dim_3.
+   *   The node keeps the index of dim_3, only its pose holds exact_dim_3
    */
   void setStart(
     const float & mx,
     const float & my,
-    const unsigned int & dim_3);
+    const unsigned int & dim_3,
+    const float & exact_dim_3 = std::numeric_limits<float>::quiet_NaN());
 
   /**
    * @brief Get maximum number of iterations to plan
@@ -256,6 +259,14 @@ protected:
   inline void populateExpansionsLog(
     const NodePtr & node, std::vector<std::tuple<float, float, float>> * expansions_log);
 
+  /**
+   * @brief Try one analytic shot from the exact start to the goal before the search
+   * @param path Path to fill if the shot succeeds
+   * @param done Set true if createPath must return the result at once
+   * @return true if a path was found
+   */
+  bool preSearchShot(CoordinateVector & path, bool & done);
+
   bool _traverse_unknown;
   bool _is_initialized;
   int _max_iterations;
@@ -269,6 +280,8 @@ protected:
   SearchInfo _search_info;
 
   Coordinates _goal_coordinates;
+  Coordinates _start_coordinates;
+  Coordinates _exact_start_coordinates;
   NodePtr _start;
   NodePtr _goal;
 

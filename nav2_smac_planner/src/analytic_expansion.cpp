@@ -80,13 +80,15 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
     if (analytic_iterations <= 0) {
       // Reset the counter and try the analytic path expansion
       analytic_iterations = desired_iterations;
-      AnalyticExpansionNodes analytic_nodes =
+      std::optional<AnalyticExpansionNodes> first_shot =
         getAnalyticPath(current_node, goal_node, getter, current_node->motion_table.state_space);
-      if (!analytic_nodes.empty()) {
+      if (first_shot.has_value()) {
+        AnalyticExpansionNodes analytic_nodes = *first_shot;
+        // The scoring needs the goal cost
+        goal_node->isNodeValid(_traverse_unknown, _collision_checker);
         // If we have a valid path, attempt to refine it
         NodePtr node = current_node;
         NodePtr test_node = current_node;
-        AnalyticExpansionNodes refined_analytic_nodes;
         for (int i = 0; i < 8; i++) {
           // Attempt to create better paths in 5 node increments, need to make sure
           // they exist for each in order to do so (maximum of 40 points back).
@@ -95,12 +97,12 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
             test_node->parent->parent->parent->parent->parent)
           {
             test_node = test_node->parent->parent->parent->parent->parent;
-            refined_analytic_nodes =
+            std::optional<AnalyticExpansionNodes> refined =
               getAnalyticPath(test_node, goal_node, getter, test_node->motion_table.state_space);
-            if (refined_analytic_nodes.empty()) {
+            if (!refined.has_value()) {
               break;
             }
-            analytic_nodes = refined_analytic_nodes;
+            analytic_nodes = *refined;
             node = test_node;
           } else {
             break;
@@ -111,27 +113,33 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
         // So, we can attempt to refine it more by increasing the possible radius
         // higher than the minimum turning radius and use the best solution based on
         // a scoring function similar to that used in traveral cost estimation.
-        auto scoringFn = [&](const AnalyticExpansionNodes & expansion) {
-            if (expansion.size() < 2) {
-              return std::numeric_limits<float>::max();
-            }
-
+        auto scoringFn = [&](const NodePtr & start_node, const AnalyticExpansionNodes & expansion) {
+            // Spacing is not uniform: segment length times the traversal cost factor,
+            // cost taken from the end of each segment
             float score = 0.0;
-            float normalized_cost = 0.0;
-            // Analytic expansions are consistently spaced
-            const float distance = hypotf(
-              expansion[1].proposed_coords.x - expansion[0].proposed_coords.x,
-              expansion[1].proposed_coords.y - expansion[0].proposed_coords.y);
-            const float & weight = expansion[0].node->motion_table.cost_penalty;
-            for (auto iter = expansion.begin(); iter != expansion.end(); ++iter) {
-              normalized_cost = iter->node->getCost() / 252.0f;
+            const float & weight = start_node->motion_table.cost_penalty;
+            float prev_x = start_node->pose.x;
+            float prev_y = start_node->pose.y;
+            for (size_t k = 0; k <= expansion.size(); k++) {
+              float x, y, cost;
+              if (k < expansion.size()) {
+                x = expansion[k].proposed_coords.x;
+                y = expansion[k].proposed_coords.y;
+                cost = expansion[k].cost;
+              } else {
+                x = goal_node->pose.x;
+                y = goal_node->pose.y;
+                cost = goal_node->getCost();
+              }
               // Search's Traversal Cost Function
-              score += distance * (1.0 + weight * normalized_cost);
+              score += hypotf(x - prev_x, y - prev_y) * (1.0 + weight * cost / 252.0f);
+              prev_x = x;
+              prev_y = y;
             }
             return score;
           };
 
-        float best_score = scoringFn(analytic_nodes);
+        float best_score = scoringFn(node, analytic_nodes);
         float score = std::numeric_limits<float>::max();
         float min_turn_rad = node->motion_table.min_turning_radius;
         const float max_min_turn_rad = 4.0 * min_turn_rad;  // Up to 4x the turning radius
@@ -149,10 +157,14 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
           } else {
             state_space = std::make_shared<ompl::base::ReedsSheppStateSpace>(min_turn_rad);
           }
-          refined_analytic_nodes = getAnalyticPath(node, goal_node, getter, state_space);
-          score = scoringFn(refined_analytic_nodes);
+          std::optional<AnalyticExpansionNodes> refined_shot =
+            getAnalyticPath(node, goal_node, getter, state_space);
+          if (!refined_shot.has_value()) {
+            continue;
+          }
+          score = scoringFn(node, *refined_shot);
           if (score <= best_score) {
-            analytic_nodes = refined_analytic_nodes;
+            analytic_nodes = *refined_shot;
             best_score = score;
           }
         }
@@ -169,10 +181,11 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
 }
 
 template<typename NodeT>
-typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes AnalyticExpansion<NodeT>::getAnalyticPath(
+std::optional<typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes>
+AnalyticExpansion<NodeT>::getAnalyticPath(
   const NodePtr & node,
   const NodePtr & goal,
-  const NodeGetter & node_getter,
+  const NodeGetter & /*node_getter*/,
   const ompl::base::StateSpacePtr & state_space)
 {
   static ompl::base::ScopedState<> from(state_space), to(state_space), s(state_space);
@@ -185,71 +198,82 @@ typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes AnalyticExpansion<Node
 
   float d = state_space->distance(from(), to());
 
-  // A move of sqrt(2) is guaranteed to be in a new cell
-  static const float sqrt_2 = sqrtf(2.0f);
-
   // If the length is too far, exit. This prevents unsafe shortcutting of paths
   // into higher cost areas far out from the goal itself, let search to the work of getting
   // close before the analytic expansion brings it home. This should never be smaller than
   // 4-5x the minimum turning radius being used, or planning times will begin to spike.
-  if (d > _search_info.analytic_expansion_max_length || d < sqrt_2) {
+  if (d > _search_info.analytic_expansion_max_length) {
+    return std::nullopt;
+  }
+
+  // Start and goal coincide: valid shot without samples
+  if (d < 1e-4f) {
     return AnalyticExpansionNodes();
   }
 
-  unsigned int num_intervals = static_cast<unsigned int>(std::floor(d / sqrt_2));
+  // Sample fractions: at most 1 cell apart, the goal (fraction 1) is not a sample
+  const unsigned int n = std::max(1u, static_cast<unsigned int>(std::ceil(d / 1.0f)));
+  std::vector<double> fractions;
+  for (unsigned int i = 1; i < n; i++) {
+    fractions.push_back(static_cast<double>(i) / n);
+  }
+
+  // Cusps: add a sample where the Reeds-Shepp path changes direction
+  auto rs_space = std::dynamic_pointer_cast<ompl::base::ReedsSheppStateSpace>(state_space);
+  if (rs_space) {
+    const auto rs_path = rs_space->reedsShepp(from(), to());
+    if (rs_path.length() > 0.0) {
+      double travelled = 0.0;
+      for (int k = 0; k < 4; k++) {
+        travelled += std::fabs(rs_path.length_[k]);
+        if (rs_path.length_[k] != 0.0 && rs_path.length_[k + 1] != 0.0 &&
+          (rs_path.length_[k] < 0.0) != (rs_path.length_[k + 1] < 0.0))
+        {
+          fractions.push_back(travelled / rs_path.length());
+        }
+      }
+    }
+  }
+  std::sort(fractions.begin(), fractions.end());
+  std::vector<double> unique_fractions;
+  for (const double f : fractions) {
+    if (f <= 0.0 || f >= 1.0) {
+      continue;
+    }
+    if (unique_fractions.empty() || f - unique_fractions.back() >= 1e-6) {
+      unique_fractions.push_back(f);
+    }
+  }
 
   AnalyticExpansionNodes possible_nodes;
-  // When "from" and "to" are zero or one cell away,
-  // num_intervals == 0
-  possible_nodes.reserve(num_intervals);  // We won't store this node or the goal
+  possible_nodes.reserve(unique_fractions.size());
   std::vector<double> reals;
   double theta;
-
-  // Pre-allocate
-  NodePtr prev(node);
-  uint64_t index = 0;
-  NodePtr next(nullptr);
   float angle = 0.0;
-  Coordinates proposed_coordinates;
   bool failure = false;
   std::vector<float> node_costs;
-  node_costs.reserve(num_intervals);
+  node_costs.reserve(unique_fractions.size());
 
   // Check intermediary poses (non-goal, non-start)
-  for (float i = 1; i <= num_intervals; i++) {
-    state_space->interpolate(from(), to(), i / num_intervals, s());
+  for (const double f : unique_fractions) {
+    state_space->interpolate(from(), to(), f, s());
     reals = s.reals();
     // Make sure in range [0, 2PI)
     theta = (reals[2] < 0.0) ? (reals[2] + 2.0 * M_PI) : reals[2];
     theta = (theta > 2.0 * M_PI) ? (theta - 2.0 * M_PI) : theta;
     angle = node->motion_table.getAngle(theta);
+    if (angle >= static_cast<float>(_dim_3_size)) {
+      angle -= static_cast<float>(_dim_3_size);
+    }
 
-    // Turn the pose into a node, and check if it is valid
-    index = NodeT::getIndex(
-      static_cast<unsigned int>(reals[0]),
-      static_cast<unsigned int>(reals[1]),
-      static_cast<unsigned int>(angle));
-    // Get the node from the graph
-    if (node_getter(index, next)) {
-      Coordinates initial_node_coords = next->pose;
-      proposed_coordinates = {static_cast<float>(reals[0]), static_cast<float>(reals[1]), angle};
-      next->setPose(proposed_coordinates);
-      if (next->isNodeValid(_traverse_unknown, _collision_checker) && next != prev) {
-        // Save the node, and its previous coordinates in case we need to abort
-        possible_nodes.emplace_back(next, initial_node_coords, proposed_coordinates);
-        node_costs.emplace_back(next->getCost());
-        prev = next;
-      } else {
-        // Abort
-        next->setPose(initial_node_coords);
-        failure = true;
-        break;
-      }
-    } else {
-      // Abort
+    const float x = static_cast<float>(reals[0]);
+    const float y = static_cast<float>(reals[1]);
+    if (_collision_checker->inCollision(x, y, angle, _traverse_unknown)) {
       failure = true;
       break;
     }
+    possible_nodes.emplace_back(Coordinates(x, y, angle), _collision_checker->getCost());
+    node_costs.emplace_back(possible_nodes.back().cost);
   }
 
   if (!failure) {
@@ -285,14 +309,8 @@ typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes AnalyticExpansion<Node
     }
   }
 
-  // Reset to initial poses to not impact future searches
-  // Restore in reverse save order: a node saved twice must end with its first-saved pose
-  for (auto it = possible_nodes.rbegin(); it != possible_nodes.rend(); ++it) {
-    it->node->setPose(it->initial_coords);
-  }
-
   if (failure) {
-    return AnalyticExpansionNodes();
+    return std::nullopt;
   }
 
   return possible_nodes;
@@ -305,27 +323,20 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::setAnalytic
   const AnalyticExpansionNodes & expanded_nodes)
 {
   _detached_nodes.clear();
-  // Legitimate final path - set the parent relationships, states, and poses
+  // Legitimate final path: one detached node per sample, chained start -> samples -> goal
   NodePtr prev = node;
-  for (const auto & node_pose : expanded_nodes) {
-    auto n = node_pose.node;
+  for (const auto & sample : expanded_nodes) {
+    _detached_nodes.push_back(std::make_unique<NodeT>(-1));
+    NodePtr n = _detached_nodes.back().get();
     cleanNode(n);
-    if (n->getIndex() != goal_node->getIndex()) {
-      if (n->wasVisited()) {
-        _detached_nodes.push_back(std::make_unique<NodeT>(-1));
-        n = _detached_nodes.back().get();
-      }
-      n->parent = prev;
-      n->pose = node_pose.proposed_coords;
-      n->visited();
-      prev = n;
-    }
+    n->parent = prev;
+    n->pose = sample.proposed_coords;
+    n->visited();
+    prev = n;
   }
-  if (goal_node != prev) {
-    goal_node->parent = prev;
-    cleanNode(goal_node);
-    goal_node->visited();
-  }
+  goal_node->parent = prev;
+  cleanNode(goal_node);
+  goal_node->visited();
   return goal_node;
 }
 
@@ -341,14 +352,14 @@ void AnalyticExpansion<NodeT>::cleanNode(const NodePtr & /*expanded_nodes*/)
 }
 
 template<>
-typename AnalyticExpansion<Node2D>::AnalyticExpansionNodes AnalyticExpansion<Node2D>::
-getAnalyticPath(
+std::optional<typename AnalyticExpansion<Node2D>::AnalyticExpansionNodes>
+AnalyticExpansion<Node2D>::getAnalyticPath(
   const NodePtr & node,
   const NodePtr & goal,
   const NodeGetter & node_getter,
   const ompl::base::StateSpacePtr & state_space)
 {
-  return AnalyticExpansionNodes();
+  return std::nullopt;
 }
 
 template<>

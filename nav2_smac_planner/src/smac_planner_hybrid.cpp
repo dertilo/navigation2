@@ -389,7 +389,15 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   if (orientation_bin >= static_cast<float>(_angle_quantizations)) {
     orientation_bin -= static_cast<float>(_angle_quantizations);
   }
-  _a_star->setStart(mx_start, my_start, static_cast<unsigned int>(orientation_bin));
+  float exact_start_bin = tf2::getYaw(start.pose.orientation) / _angle_bin_size;
+  while (exact_start_bin < 0.0f) {
+    exact_start_bin += static_cast<float>(_angle_quantizations);
+  }
+  while (exact_start_bin >= static_cast<float>(_angle_quantizations)) {
+    exact_start_bin -= static_cast<float>(_angle_quantizations);
+  }
+  _a_star->setStart(
+    mx_start, my_start, static_cast<unsigned int>(orientation_bin), exact_start_bin);
 
   // Set goal point, in A* bin search coordinates
   if (!costmap->worldToMapContinuous(
