@@ -16,6 +16,7 @@
 #ifndef NAV2_SMAC_PLANNER__A_STAR_HPP_
 #define NAV2_SMAC_PLANNER__A_STAR_HPP_
 
+#include <limits>
 #include <vector>
 #include <iostream>
 #include <unordered_map>
@@ -127,11 +128,14 @@ public:
    * @param mx The node X index of the goal
    * @param my The node Y index of the goal
    * @param dim_3 The node dim_3 index of the goal
+   * @param exact_dim_3 Exact goal dim_3 (heading in bin units), NaN: use dim_3.
+   *   The node keeps the index of dim_3, only its pose holds exact_dim_3
    */
   void setGoal(
     const float & mx,
     const float & my,
-    const unsigned int & dim_3);
+    const unsigned int & dim_3,
+    const float & exact_dim_3 = std::numeric_limits<float>::quiet_NaN());
 
   /**
    * @brief Set the starting pose for planning, as a node index

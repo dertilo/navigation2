@@ -192,7 +192,8 @@ template<>
 void AStarAlgorithm<Node2D>::setGoal(
   const float & mx,
   const float & my,
-  const unsigned int & dim_3)
+  const unsigned int & dim_3,
+  const float & /*exact_dim_3*/)
 {
   if (dim_3 != 0) {
     throw std::runtime_error("Node type Node2D cannot be given non-zero goal dim 3.");
@@ -210,7 +211,8 @@ template<typename NodeT>
 void AStarAlgorithm<NodeT>::setGoal(
   const float & mx,
   const float & my,
-  const unsigned int & dim_3)
+  const unsigned int & dim_3,
+  const float & exact_dim_3)
 {
   _goal = addToGraph(
     NodeT::getIndex(
@@ -230,7 +232,12 @@ void AStarAlgorithm<NodeT>::setGoal(
   }
 
   _goal_coordinates = goal_coords;
-  _goal->setPose(_goal_coordinates);
+  if (std::isnan(exact_dim_3)) {
+    _goal->setPose(_goal_coordinates);
+  } else {
+    // Node index and search target keep the bin, the node pose holds the exact heading
+    _goal->setPose(typename NodeT::Coordinates(mx, my, exact_dim_3));
+  }
 }
 
 template<typename NodeT>

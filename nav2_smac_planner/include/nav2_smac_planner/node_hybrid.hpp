@@ -110,7 +110,7 @@ struct HybridMotionTable
    * @param bin_idx Index of the bin
    * @return Raw orientation in radians
    */
-  float getAngleFromBin(const unsigned int & bin_idx);
+  float getAngleFromBin(const float & bin_idx);
 
   /**
    * @brief Get the angle scaled across bins from a raw orientation
