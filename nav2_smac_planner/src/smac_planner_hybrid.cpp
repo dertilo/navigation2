@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License. Reserved.
 
+#include <cassert>
 #include <string>
 #include <memory>
 #include <vector>
@@ -107,8 +108,14 @@ void SmacPlannerHybrid::configure(
     node, name + ".hc_rs_legs", rclcpp::ParameterValue(false));
   node->get_parameter(name + ".hc_rs_legs", _hc_rs_legs);
   nav2_util::declare_parameter_if_not_declared(
-    node, name + ".hc_rs_sigmas", rclcpp::ParameterValue(std::vector<double>{0.0506, 0.101}));
+    node, name + ".hc_rs_sigmas", rclcpp::ParameterValue(SearchInfo().hc_rs_sigmas));
   node->get_parameter(name + ".hc_rs_sigmas", _hc_rs_sigmas);
+  // HC-RS as the analytic shot of the search (hybrid, Reeds-Shepp only), default off
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".hc_rs_shot", rclcpp::ParameterValue(false));
+  node->get_parameter(name + ".hc_rs_shot", _hc_rs_shot);
+  _search_info.hc_rs_shot = _hc_rs_shot;
+  _search_info.hc_rs_sigmas = _hc_rs_sigmas;
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".minimum_turning_radius", rclcpp::ParameterValue(0.4));
@@ -547,12 +554,52 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
 #endif
 
   // Smooth plan
+  // With an HC-RS shot only the search part is smoothed, the shot poses stay as they are
+  const auto & shot_info = _a_star->getShotInfo();
+  const bool shot_split = _hc_rs_shot && shot_info.valid && shot_info.hc_rs &&
+    plan.poses.size() >= shot_info.n_poses + 2;
+  const size_t junction = shot_split ? plan.poses.size() - 2 - shot_info.n_poses : 0;
   if (_smoother && num_iterations > 1) {
-    _smoother->smooth(plan, costmap, time_remaining);
+    if (!shot_split) {
+      _smoother->smooth(plan, costmap, time_remaining);
+    } else if (junction >= 1) {
+      nav_msgs::msg::Path search_part;
+      search_part.header = plan.header;
+      search_part.poses.assign(plan.poses.begin(), plan.poses.begin() + junction + 1);
+      _smoother->smooth(search_part, costmap, time_remaining);
+      // Smoother::smooth never changes the pose count
+      assert(search_part.poses.size() == junction + 1);
+      std::copy(search_part.poses.begin(), search_part.poses.end(), plan.poses.begin());
+    }
+  }
+
+  // One log line per plan with an HC-RS shot
+  double junction_curv3 = 0.0;
+  if (_hc_rs_shot) {
+    static const char * const turn_names[] =
+    {"UNKNOWN", "FORWARD", "LEFT", "RIGHT", "REVERSE", "REV_LEFT", "REV_RIGHT"};
+    static const char * const case_names[] = {"n/a", "reproduces", "recovered", "fallback 0"};
+    if (shot_split) {
+      std::vector<PlanPose> jp;
+      for (const auto & p : plan.poses) {
+        jp.push_back({p.pose.position.x, p.pose.position.y, tf2::getYaw(p.pose.orientation)});
+      }
+      junction_curv3 = steeringCurvatureAt(jp, junction);
+      RCLCPP_INFO(
+        _logger,
+        "HC-RS shot: iterations %d, junction %zu, shot poses %zu, sigma %g, start kappa %g, "
+        "curvature3 at junction %g, turn_dir %s, primitive case %s, primitive reproduces pose %s",
+        num_iterations, junction, shot_info.n_poses, shot_info.sigma, shot_info.start_kappa,
+        junction_curv3, turn_names[shot_info.turn_dir], case_names[shot_info.prim_case],
+        shot_info.primitive_reproduces < 0 ? "n/a" : (shot_info.primitive_reproduces ? "yes" : "no"));
+    } else {
+      RCLCPP_INFO(
+        _logger, "HC-RS shot: iterations %d, plan ends without an HC-RS shot", num_iterations);
+    }
   }
 
   // HC-RS per leg: clothoid ramps instead of curvature steps, same footprint check as the shot
-  if (_hc_rs_legs && plan.poses.size() > 1) {
+  if (_hc_rs_legs && plan.poses.size() > 1 && !(shot_split && junction == 0)) {
     std::vector<PlanPose> hc_poses;
     hc_poses.reserve(plan.poses.size());
     for (const auto & p : plan.poses) {
@@ -575,7 +622,9 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
       };
     applyHcRsLegs(
       hc_poses, 1.0 / static_cast<double>(_minimum_turning_radius_global_coords), _hc_rs_sigmas,
-      0.05, hc_in_collision, _logger);
+      0.05, hc_in_collision, _logger,
+      shot_split ? junction : std::numeric_limits<size_t>::max(),
+      shot_split ? shot_info.start_kappa : 0.0);
     plan.poses.clear();
     plan.poses.reserve(hc_poses.size());
     for (const auto & hp : hc_poses) {

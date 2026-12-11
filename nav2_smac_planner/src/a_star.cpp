@@ -311,6 +311,7 @@ bool AStarAlgorithm<NodeT>::createPath(
   _tolerance = tolerance;
   _best_heuristic_node = {std::numeric_limits<float>::max(), 0};
   clearQueue();
+  _expander->resetShotInfo();
 
   if (!areInputsValid()) {
     return false;

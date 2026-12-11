@@ -51,6 +51,8 @@ struct SearchInfo
   bool allow_primitive_interpolation{false};
   bool downsample_obstacle_heuristic{true};
   bool use_quadratic_cost_penalty{false};
+  bool hc_rs_shot{false};
+  std::vector<double> hc_rs_sigmas{0.0506, 0.101};
 };
 
 /**

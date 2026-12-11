@@ -20,6 +20,8 @@
 #include <functional>
 #include <vector>
 #include <list>
+#include <array>
+#include <map>
 #include <memory>
 
 #include "nav2_smac_planner/node_2d.hpp"
@@ -27,6 +29,11 @@
 #include "nav2_smac_planner/node_lattice.hpp"
 #include "nav2_smac_planner/types.hpp"
 #include "nav2_smac_planner/constants.hpp"
+
+namespace steering
+{
+class HC_Reeds_Shepp_State_Space;
+}
 
 namespace nav2_smac_planner
 {
@@ -58,6 +65,23 @@ public:
   };
 
   typedef std::vector<AnalyticExpansionNode> AnalyticExpansionNodes;
+
+  /**
+   * @struct nav2_smac_planner::AnalyticExpansion::ShotInfo
+   * @brief What the last accepted shot was built from (HC-RS shot only, else valid stays false)
+   */
+  struct ShotInfo
+  {
+    bool valid{false};
+    size_t n_poses{0};  // shot poses between the start node and the goal
+    bool hc_rs{false};
+    double sigma{0.0};
+    double start_kappa{0.0};
+    int turn_dir{0};  // TurnDirection of the shot's start node, 0 = unknown / none
+    int primitive_reproduces{-1};  // 1 = parent pose + stored primitive reproduce the pose, 0 = not, -1 = n/a
+    int prim_case{0};  // 0 = n/a, 1 = reproduces, 2 = recovered, 3 = fallback kappa 0
+    int used_turn_dir{0};  // TurnDirection that gave the start kappa
+  };
 
   /**
    * @brief Constructor for analytic expansion object
@@ -120,6 +144,16 @@ public:
    */
   void cleanNode(const NodePtr & nodes);
 
+  /**
+   * @brief Info on the shot handed to the last setAnalyticPath call
+   */
+  const ShotInfo & getShotInfo() const {return _shot_info;}
+
+  /**
+   * @brief Forget the info of a former plan
+   */
+  void resetShotInfo() {_shot_info = ShotInfo(); _last_info = ShotInfo();}
+
 protected:
   MotionModel _motion_model;
   SearchInfo _search_info;
@@ -127,6 +161,27 @@ protected:
   unsigned int _dim_3_size;
   GridCollisionChecker * _collision_checker;
   std::list<std::unique_ptr<NodeT>> _detached_nodes;
+  ShotInfo _last_info;  // of the last getAnalyticPath that returned a shot
+  ShotInfo _shot_info;  // of the shot set by setAnalyticPath
+  // one HC-RS state space per sigma, built on first use (kappa_max, sigma, res are fixed)
+  std::map<double, std::shared_ptr<steering::HC_Reeds_Shepp_State_Space>> _hc_spaces;
+
+  /**
+   * @brief Collision and cost check of shot samples given as (x, y, theta in rad), cell units
+   * @param count Number of samples
+   * @param sample Sample generator, index -> pose; called only up to the first collision
+   * @param d Reeds-Shepp length of the shot in cells, for the cost override
+   */
+  std::optional<AnalyticExpansionNodes> checkShot(
+    const NodePtr & node, const NodePtr & goal, float d,
+    size_t count, const std::function<std::array<double, 3>(size_t)> & sample);
+
+  /**
+   * @brief HC-RS shot samples (x, y, theta in rad) in cell units, without start and goal
+   * @return false if no sigma of the ladder gave a collision-free, cost-ok shot
+   */
+  bool getHcRsShot(
+    const NodePtr & node, const NodePtr & goal, float d, AnalyticExpansionNodes & out);
 };
 
 }  // namespace nav2_smac_planner

@@ -17,9 +17,17 @@
 #include <ompl/base/spaces/ReedsSheppStateSpace.h>
 
 #include <algorithm>
+#include <functional>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <type_traits>
 #include <vector>
 #include <memory>
 
+#include "steering_functions/hc_cc_state_space/hc_reeds_shepp_state_space.hpp"
+
+#include "rclcpp/logging.hpp"
 #include "nav2_smac_planner/analytic_expansion.hpp"
 
 namespace nav2_smac_planner
@@ -149,6 +157,13 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
           return setAnalyticPath(node, goal_node, analytic_nodes);
         }
 
+        // HC-RS shot: the radius ladder is an OMPL one, it is dropped
+        if (std::is_same<NodeT, NodeHybrid>::value && _search_info.hc_rs_shot &&
+          _motion_model == MotionModel::REEDS_SHEPP)
+        {
+          return setAnalyticPath(node, goal_node, analytic_nodes);
+        }
+
         while (min_turn_rad < max_min_turn_rad) {
           min_turn_rad += 0.5;  // In Grid Coords, 1/2 cell steps
           ompl::base::StateSpacePtr state_space;
@@ -208,7 +223,19 @@ AnalyticExpansion<NodeT>::getAnalyticPath(
 
   // Start and goal coincide: valid shot without samples
   if (d < 1e-4f) {
+    _last_info = ShotInfo();
     return AnalyticExpansionNodes();
+  }
+
+  // HC-RS shot: the RS length above only gates, the samples come from the HC-RS path
+  if (std::is_same<NodeT, NodeHybrid>::value && _search_info.hc_rs_shot &&
+    _motion_model == MotionModel::REEDS_SHEPP)
+  {
+    AnalyticExpansionNodes hc_nodes;
+    if (!getHcRsShot(node, goal, d, hc_nodes)) {
+      return std::nullopt;
+    }
+    return hc_nodes;
   }
 
   // Sample fractions: at most 1 cell apart, the goal (fraction 1) is not a sample
@@ -245,29 +272,45 @@ AnalyticExpansion<NodeT>::getAnalyticPath(
     }
   }
 
+  auto gen = [&](size_t k) -> std::array<double, 3> {
+      state_space->interpolate(from(), to(), unique_fractions[k], s());
+      const std::vector<double> reals = s.reals();
+      return {reals[0], reals[1], reals[2]};
+    };
+  auto result = checkShot(node, goal, d, unique_fractions.size(), gen);
+  if (result.has_value()) {
+    _last_info = ShotInfo();
+  }
+  return result;
+}
+
+template<typename NodeT>
+std::optional<typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes>
+AnalyticExpansion<NodeT>::checkShot(
+  const NodePtr & node, const NodePtr & goal, float d,
+  size_t count, const std::function<std::array<double, 3>(size_t)> & sample)
+{
   AnalyticExpansionNodes possible_nodes;
-  possible_nodes.reserve(unique_fractions.size());
-  std::vector<double> reals;
+  possible_nodes.reserve(count);
   double theta;
   float angle = 0.0;
   bool failure = false;
   std::vector<float> node_costs;
-  node_costs.reserve(unique_fractions.size());
+  node_costs.reserve(count);
 
   // Check intermediary poses (non-goal, non-start)
-  for (const double f : unique_fractions) {
-    state_space->interpolate(from(), to(), f, s());
-    reals = s.reals();
+  for (size_t si = 0; si < count; si++) {
+    const std::array<double, 3> smp = sample(si);
     // Make sure in range [0, 2PI)
-    theta = (reals[2] < 0.0) ? (reals[2] + 2.0 * M_PI) : reals[2];
+    theta = (smp[2] < 0.0) ? (smp[2] + 2.0 * M_PI) : smp[2];
     theta = (theta > 2.0 * M_PI) ? (theta - 2.0 * M_PI) : theta;
     angle = node->motion_table.getAngle(theta);
     if (angle >= static_cast<float>(_dim_3_size)) {
       angle -= static_cast<float>(_dim_3_size);
     }
 
-    const float x = static_cast<float>(reals[0]);
-    const float y = static_cast<float>(reals[1]);
+    const float x = static_cast<float>(smp[0]);
+    const float y = static_cast<float>(smp[1]);
     if (_collision_checker->inCollision(x, y, angle, _traverse_unknown)) {
       failure = true;
       break;
@@ -317,12 +360,167 @@ AnalyticExpansion<NodeT>::getAnalyticPath(
 }
 
 template<typename NodeT>
+bool AnalyticExpansion<NodeT>::getHcRsShot(
+  const NodePtr & node, const NodePtr & goal, float d, AnalyticExpansionNodes & out)
+{
+  if constexpr (std::is_same<NodeT, NodeHybrid>::value) {
+    const nav2_costmap_2d::Costmap2D * costmap = _collision_checker->getCostmap();
+    const double res = costmap->getResolution();
+    const double ox = costmap->getOriginX();
+    const double oy = costmap->getOriginY();
+    auto & mt = node->motion_table;
+    const double kappa_max = 1.0 / (static_cast<double>(mt.min_turning_radius) * res);
+
+    // Steering curvature of the primitive that reached the node, 0 without one
+    double start_kappa = 0.0;
+    int turn_dir = 0;
+    int reproduces = -1;
+    int prim_case = 0;
+    int used_td = 0;
+    const unsigned int idx = node->getMotionPrimitiveIndex();
+    if (idx != std::numeric_limits<unsigned int>::max() && idx < mt.projections.size()) {
+      turn_dir = static_cast<int>(node->getTurnDirection());
+      // Steering kappa of a primitive: 0 straight, +-1/R of the projection's radius when turning
+      auto kappa_of = [&](unsigned int k, TurnDirection td) {
+          double sign = 0.0;
+          if (td == TurnDirection::LEFT || td == TurnDirection::REV_LEFT) {
+            sign = 1.0;
+          } else if (td == TurnDirection::RIGHT || td == TurnDirection::REV_RIGHT) {
+            sign = -1.0;
+          }
+          double kap = 0.0;
+          if (sign != 0.0) {
+            const auto & pr = mt.projections[k];
+            const double chord = std::hypot(pr._x, pr._y);
+            const double ang = std::fabs(pr._theta) * mt.bin_size;
+            if (chord > 0.0 && ang > 0.0) {
+              const double r_cells = chord / (2.0 * std::sin(ang / 2.0));
+              kap = std::min(1.0 / (r_cells * res), kappa_max);
+              // snap to kappa_max within 1e-6 relative
+              if (std::fabs(kap - kappa_max) <= 1e-6 * kappa_max) {
+                kap = kappa_max;
+              }
+              kap *= sign;
+            }
+          }
+          return kap;
+        };
+      auto reproduces_pose = [&](const MotionPose & p) {
+          double dth = std::fabs(p._theta - node->pose.theta);
+          dth = std::min(dth, std::fabs(dth - mt.num_angle_quantization_float));
+          return std::fabs(p._x - node->pose.x) < 1e-3 && std::fabs(p._y - node->pose.y) < 1e-3 &&
+                 dth < 1e-3;
+        };
+      if (node->parent) {
+        const auto proj = mt.getProjections(node->parent);
+        if (idx < proj.size() && reproduces_pose(proj[idx])) {
+          reproduces = 1;
+          prim_case = 1;
+          used_td = turn_dir;
+          start_kappa = kappa_of(idx, node->getTurnDirection());
+        } else {
+          reproduces = 0;
+          prim_case = 3;
+          for (unsigned int k = 0; k < proj.size() && k < mt.projections.size(); k++) {
+            if (reproduces_pose(proj[k])) {
+              prim_case = 2;
+              used_td = static_cast<int>(proj[k]._turn_dir);
+              start_kappa = kappa_of(k, proj[k]._turn_dir);
+              break;
+            }
+          }
+        }
+      }
+    }
+    RCLCPP_DEBUG(
+      rclcpp::get_logger("smac_hc_rs_shot"),
+      "HC-RS call: node turn_dir %d, primitive case %d, used turn_dir %d, start kappa %g",
+      turn_dir, prim_case, used_td, start_kappa);
+
+    steering::State s0, s1;
+    s0.x = ox + node->pose.x * res;
+    s0.y = oy + node->pose.y * res;
+    s0.theta = mt.getAngleFromBin(node->pose.theta);
+    s0.kappa = start_kappa;
+    s0.d = 0.0;
+    s1.x = ox + goal->pose.x * res;
+    s1.y = oy + goal->pose.y * res;
+    s1.theta = mt.getAngleFromBin(goal->pose.theta);
+    s1.kappa = 0.0;
+    s1.d = 0.0;
+
+    for (const double sigma : _search_info.hc_rs_sigmas) {
+      std::vector<steering::State> path;
+      try {
+        auto & sp = _hc_spaces[sigma];
+        if (!sp) {
+          sp = std::make_shared<steering::HC_Reeds_Shepp_State_Space>(kappa_max, sigma, res);
+        }
+        path = sp->get_path(s0, s1);
+      } catch (const std::exception &) {
+        continue;
+      }
+      if (path.size() < 2) {
+        continue;
+      }
+      // Drop start and goal. A sample equal (world coordinates) to the one before it, the start
+      // state at i == 1 included, is dropped: at a cusp the library may emit the same pose twice
+      auto same = [](double ax, double ay, double at, double bx, double by, double bt) {
+          return std::hypot(ax - bx, ay - by) < 1e-9 &&
+                 std::fabs(std::remainder(at - bt, 2.0 * M_PI)) < 1e-9;
+        };
+      std::vector<std::array<double, 3>> samples;  // world
+      samples.reserve(path.size());
+      double px = path[0].x, py = path[0].y, pt = path[0].theta;
+      for (size_t i = 1; i + 1 < path.size(); i++) {
+        const auto & p = path[i];
+        if (same(p.x, p.y, p.theta, px, py, pt)) {
+          continue;
+        }
+        samples.push_back({p.x, p.y, p.theta});
+        px = p.x; py = p.y; pt = p.theta;
+      }
+      if (!samples.empty() &&
+        same(samples.back()[0], samples.back()[1], samples.back()[2],
+        path.back().x, path.back().y, path.back().theta))
+      {
+        samples.pop_back();
+      }
+      auto gen = [&](size_t k) -> std::array<double, 3> {
+          return {(samples[k][0] - ox) / res, (samples[k][1] - oy) / res, samples[k][2]};
+        };
+      auto result = checkShot(node, goal, d, samples.size(), gen);
+      if (result.has_value()) {
+        out = std::move(*result);
+        _last_info = ShotInfo();
+        _last_info.valid = true;
+        _last_info.hc_rs = true;
+        _last_info.sigma = sigma;
+        _last_info.start_kappa = start_kappa;
+        _last_info.turn_dir = turn_dir;
+        _last_info.primitive_reproduces = reproduces;
+        _last_info.prim_case = prim_case;
+        _last_info.used_turn_dir = used_td;
+        return true;
+      }
+    }
+    return false;
+  } else {
+    (void)node; (void)goal; (void)d; (void)out;
+    return false;
+  }
+}
+
+template<typename NodeT>
 typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::setAnalyticPath(
   const NodePtr & node,
   const NodePtr & goal_node,
   const AnalyticExpansionNodes & expanded_nodes)
 {
   _detached_nodes.clear();
+  _shot_info = _last_info;
+  _shot_info.valid = true;
+  _shot_info.n_poses = expanded_nodes.size();
   // Legitimate final path: one detached node per sample, chained start -> samples -> goal
   NodePtr prev = node;
   for (const auto & sample : expanded_nodes) {
@@ -358,6 +556,15 @@ AnalyticExpansion<Node2D>::getAnalyticPath(
   const NodePtr & goal,
   const NodeGetter & node_getter,
   const ompl::base::StateSpacePtr & state_space)
+{
+  return std::nullopt;
+}
+
+template<>
+std::optional<typename AnalyticExpansion<Node2D>::AnalyticExpansionNodes>
+AnalyticExpansion<Node2D>::checkShot(
+  const NodePtr & /*node*/, const NodePtr & /*goal*/, float /*d*/,
+  size_t /*count*/, const std::function<std::array<double, 3>(size_t)> & /*sample*/)
 {
   return std::nullopt;
 }

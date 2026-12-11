@@ -48,10 +48,21 @@ double curvature3(const PlanPose & a, const PlanPose & b, const PlanPose & c)
 
 }  // namespace
 
+double steeringCurvatureAt(const std::vector<PlanPose> & poses, size_t j)
+{
+  if (j < 2 || j >= poses.size()) {
+    return 0.0;
+  }
+  const double along = (poses[j].x - poses[j - 1].x) * std::cos(poses[j - 1].yaw) +
+    (poses[j].y - poses[j - 1].y) * std::sin(poses[j - 1].yaw);
+  const int dir = (along >= 0.0) ? 1 : -1;
+  return dir * curvature3(poses[j - 2], poses[j - 1], poses[j]);
+}
+
 void applyHcRsLegs(
   std::vector<PlanPose> & poses, double kappa_max, const std::vector<double> & sigmas,
   double discretization, const std::function<bool(const PlanPose &)> & in_collision,
-  const rclcpp::Logger & logger)
+  const rclcpp::Logger & logger, size_t skip_from, double skip_kappa)
 {
   if (poses.size() < 2) {
     return;
@@ -64,11 +75,19 @@ void applyHcRsLegs(
     dir[i] = (along >= 0.0) ? 1 : -1;
   }
   // Leg ends: start, every pose where the direction changes, goal
+  // (with a shot, the junction is one too, so that no leg spans into the shot)
+  const bool has_skip = skip_from > 0 && skip_from < poses.size() - 1;
   std::vector<size_t> ends = {0};
   for (size_t i = 0; i + 1 < dir.size(); i++) {
+    if (has_skip && i + 1 >= skip_from) {
+      break;
+    }
     if (dir[i] != dir[i + 1]) {
       ends.push_back(i + 1);
     }
+  }
+  if (has_skip) {
+    ends.push_back(skip_from);
   }
   ends.push_back(poses.size() - 1);
 
@@ -76,11 +95,20 @@ void applyHcRsLegs(
   out.reserve(poses.size());
   for (size_t k = 0; k + 1 < ends.size(); k++) {
     const size_t i = ends[k], j = ends[k + 1];
+    if (has_skip && i >= skip_from) {
+      // the shot leg: poses as they are, the leg's first pose is the previous leg's last pose
+      out.insert(out.end(), poses.begin() + i + 1, poses.begin() + j + 1);
+      RCLCPP_INFO(logger, "HC-RS leg %zu (plan poses %zu-%zu): HC-RS shot, skipped", k, i, j);
+      continue;
+    }
     // Steering curvature at both leg ends, from 3 consecutive positions, clamped
     double k0 = 0.0, k1 = 0.0;
     if (j - i >= 2) {
       k0 = dir[i] * curvature3(poses[i], poses[i + 1], poses[i + 2]);
       k1 = dir[i] * curvature3(poses[j - 2], poses[j - 1], poses[j]);
+    }
+    if (has_skip && j == skip_from) {
+      k1 = skip_kappa;
     }
     k0 = std::clamp(k0, -kappa_max, kappa_max);
     k1 = std::clamp(k1, -kappa_max, kappa_max);

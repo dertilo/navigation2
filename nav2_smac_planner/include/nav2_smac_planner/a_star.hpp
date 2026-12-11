@@ -118,6 +118,14 @@ public:
     std::vector<std::tuple<float, float, float>> * expansions_log = nullptr);
 
   /**
+   * @brief Info on the shot of the last createPath, valid only if that plan ends in a shot
+   */
+  const typename AnalyticExpansion<NodeT>::ShotInfo & getShotInfo() const
+  {
+    return _expander->getShotInfo();
+  }
+
+  /**
    * @brief Sets the collision checker to use
    * @param collision_checker Collision checker to use for checking state validity
    */

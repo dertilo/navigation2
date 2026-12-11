@@ -114,6 +114,7 @@ protected:
   unsigned int _angle_quantizations;
   bool _allow_unknown;
   bool _hc_rs_legs;
+  bool _hc_rs_shot;
   std::vector<double> _hc_rs_sigmas;
   int _max_iterations;
   int _max_on_approach_iterations;
