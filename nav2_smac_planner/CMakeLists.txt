@@ -23,6 +23,7 @@ find_package(eigen3_cmake_module REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(angles REQUIRED)
 find_package(ompl REQUIRED)
+find_package(steering_functions REQUIRED)
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
@@ -63,6 +64,7 @@ set(dependencies
 # Hybrid plugin
 add_library(${library_name} SHARED
   src/smac_planner_hybrid.cpp
+  src/hc_rs_legs.cpp
   src/a_star.cpp
   src/collision_checker.cpp
   src/smoother.cpp
@@ -74,7 +76,7 @@ add_library(${library_name} SHARED
   src/node_basic.cpp
 )
 
-target_link_libraries(${library_name} ${OMPL_LIBRARIES})
+target_link_libraries(${library_name} ${OMPL_LIBRARIES} steering_functions::steering_functions)
 target_include_directories(${library_name} PUBLIC ${Eigen3_INCLUDE_DIRS})
 
 ament_target_dependencies(${library_name}

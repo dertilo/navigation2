@@ -21,6 +21,7 @@
 
 #include "Eigen/Core"
 #include "nav2_smac_planner/smac_planner_hybrid.hpp"
+#include "nav2_smac_planner/hc_rs_legs.hpp"
 
 // #define BENCHMARK_TESTING
 
@@ -100,6 +101,14 @@ void SmacPlannerHybrid::configure(
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".smooth_path", rclcpp::ParameterValue(true));
   node->get_parameter(name + ".smooth_path", smooth_path);
+
+  // HC-RS per leg after Smac's own smoother, default off
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".hc_rs_legs", rclcpp::ParameterValue(false));
+  node->get_parameter(name + ".hc_rs_legs", _hc_rs_legs);
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".hc_rs_sigmas", rclcpp::ParameterValue(std::vector<double>{0.0506, 0.101}));
+  node->get_parameter(name + ".hc_rs_sigmas", _hc_rs_sigmas);
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".minimum_turning_radius", rclcpp::ParameterValue(0.4));
@@ -540,6 +549,41 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   // Smooth plan
   if (_smoother && num_iterations > 1) {
     _smoother->smooth(plan, costmap, time_remaining);
+  }
+
+  // HC-RS per leg: clothoid ramps instead of curvature steps, same footprint check as the shot
+  if (_hc_rs_legs && plan.poses.size() > 1) {
+    std::vector<PlanPose> hc_poses;
+    hc_poses.reserve(plan.poses.size());
+    for (const auto & p : plan.poses) {
+      hc_poses.push_back({p.pose.position.x, p.pose.position.y, tf2::getYaw(p.pose.orientation)});
+    }
+    auto hc_in_collision = [&](const PlanPose & p) {
+        float mx, my;
+        if (!costmap->worldToMapContinuous(p.x, p.y, mx, my)) {
+          return true;
+        }
+        double yaw = std::fmod(p.yaw, 2.0 * M_PI);
+        if (yaw < 0.0) {
+          yaw += 2.0 * M_PI;
+        }
+        float bin = static_cast<float>(yaw / _angle_bin_size);
+        if (bin >= static_cast<float>(_angle_quantizations)) {
+          bin -= static_cast<float>(_angle_quantizations);
+        }
+        return _collision_checker.inCollision(mx, my, bin, _allow_unknown);
+      };
+    applyHcRsLegs(
+      hc_poses, 1.0 / static_cast<double>(_minimum_turning_radius_global_coords), _hc_rs_sigmas,
+      0.05, hc_in_collision, _logger);
+    plan.poses.clear();
+    plan.poses.reserve(hc_poses.size());
+    for (const auto & hp : hc_poses) {
+      pose.pose.position.x = hp.x;
+      pose.pose.position.y = hp.y;
+      pose.pose.orientation = getWorldOrientation(static_cast<float>(hp.yaw));
+      plan.poses.push_back(pose);
+    }
   }
 
 #ifdef BENCHMARK_TESTING
